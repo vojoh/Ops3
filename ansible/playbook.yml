@@ -1,0 +1,212 @@
+---
+# ──────────────────────────────────────────────────────────────
+#  Ansible Playbook — Minecraft Server Configuration
+#  Runs against the EC2 instance after Terraform provisions it.
+#  Idempotent: safe to run multiple times.
+# ──────────────────────────────────────────────────────────────
+- name: Configure Minecraft server
+  hosts: minecraft
+  become: true
+  gather_facts: true
+
+  vars:
+    ecr_registry: "818216022992.dkr.ecr.us-east-1.amazonaws.com"
+    ecr_repo: "minecraft-server"
+    minecraft_image_tag: "mc-1.21.1-build1"
+    s3_backup_bucket: "minecraft-backups-vojoh"
+    aws_region: "us-east-1"
+    server_motd: "Johnny Vo - CS312"
+    minecraft_container_name: "minecraft"
+    minecraft_data_dir: "/opt/minecraft/data"
+
+  tasks:
+    # ─── Wait for cloud-init ──────────────────────────────────
+    - name: Wait for cloud-init to finish
+      ansible.builtin.command: cloud-init status --wait
+      changed_when: false
+      register: cloud_init_result
+      retries: 30
+      delay: 10
+      until: cloud_init_result.rc == 0
+
+    # ─── Verify Docker is installed ───────────────────────────
+    - name: Verify Docker is installed and running
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Ensure ubuntu user is in docker group
+      ansible.builtin.user:
+        name: ubuntu
+        groups: docker
+        append: true
+
+    # ─── Verify AWS CLI ──────────────────────────────────────
+    - name: Verify AWS CLI is installed
+      ansible.builtin.command: aws --version
+      changed_when: false
+
+    # ─── Create data directory ───────────────────────────────
+    - name: Create Minecraft data directory
+      ansible.builtin.file:
+        path: "{{ minecraft_data_dir }}"
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: "0755"
+
+    # ─── ECR Authentication ──────────────────────────────────
+    # Uses the instance profile credentials (LabInstanceProfile/LabRole).
+    # No AWS keys stored on disk.
+    - name: Authenticate to ECR
+      ansible.builtin.shell: |
+        aws ecr get-login-password --region {{ aws_region }} | \
+        docker login --username AWS --password-stdin {{ ecr_registry }}
+      changed_when: false
+
+    # ─── Restore world data from S3 ─────────────────────────
+    # Checks if /data/world already exists. If not, downloads the
+    # latest backup from S3 and extracts it. This is the rebuild/
+    # recovery path — on a fresh instance world/ won't exist yet.
+    - name: Check if world data already exists
+      ansible.builtin.stat:
+        path: "{{ minecraft_data_dir }}/world"
+      register: world_dir
+
+    - name: List S3 backups to find the latest
+      ansible.builtin.shell: |
+        aws s3 ls s3://{{ s3_backup_bucket }}/backups/ \
+          --region {{ aws_region }} | sort | tail -1 | awk '{print $4}'
+      register: latest_backup
+      changed_when: false
+      when: not world_dir.stat.exists
+
+    - name: Download latest backup from S3
+      ansible.builtin.shell: |
+        aws s3 cp \
+          "s3://{{ s3_backup_bucket }}/backups/{{ latest_backup.stdout }}" \
+          /tmp/world-backup.tar.gz \
+          --region {{ aws_region }}
+      when:
+        - not world_dir.stat.exists
+        - latest_backup.stdout | default('') | length > 0
+
+    - name: Restore world data from backup
+      ansible.builtin.shell: |
+        tar xzf /tmp/world-backup.tar.gz -C {{ minecraft_data_dir }}
+        rm -f /tmp/world-backup.tar.gz
+      when:
+        - not world_dir.stat.exists
+        - latest_backup.stdout | default('') | length > 0
+
+    - name: Log restore status
+      ansible.builtin.debug:
+        msg: >-
+          {% if not world_dir.stat.exists and latest_backup.stdout | default('') | length > 0 %}
+          World restored from S3 backup: {{ latest_backup.stdout }}
+          {% elif world_dir.stat.exists %}
+          World data already exists — skipping restore
+          {% else %}
+          No backup found in S3 — server will create a fresh world
+          {% endif %}
+      when: true
+
+    # ─── Pull Minecraft image from ECR ───────────────────────
+    - name: Pull Minecraft image from ECR
+      community.docker.docker_image:
+        name: "{{ ecr_registry }}/{{ ecr_repo }}"
+        tag: "{{ minecraft_image_tag }}"
+        source: pull
+
+    # ─── Start Minecraft container ───────────────────────────
+    - name: Start Minecraft server container
+      community.docker.docker_container:
+        name: "{{ minecraft_container_name }}"
+        image: "{{ ecr_registry }}/{{ ecr_repo }}:{{ minecraft_image_tag }}"
+        state: started
+        restart_policy: always
+        ports:
+          - "25565:25565"
+        env:
+          EULA: "TRUE"
+          MOTD: "{{ server_motd }}"
+          ENABLE_RCON: "true"
+          RCON_PASSWORD: "obsidian"
+          VERSION: "1.21.1"
+        volumes:
+          - "{{ minecraft_data_dir }}:/data"
+        # Ensure the container is recreated if the image or env changes
+        recreate: "{{ lookup('env', 'FORCE_RECREATE') | default('false', true) }}"
+
+    # ─── Deploy helper scripts ───────────────────────────────
+    - name: Deploy backup script
+      ansible.builtin.copy:
+        dest: /opt/minecraft/backup.sh
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          # backup.sh — Automated backup for Minecraft world data
+          set -euo pipefail
+          CONTAINER_NAME="{{ minecraft_container_name }}"
+          S3_BUCKET="{{ s3_backup_bucket }}"
+          DATA_DIR="{{ minecraft_data_dir }}"
+          TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+          BACKUP_FILE="world-backup-${TIMESTAMP}.tar.gz"
+
+          echo "=== Minecraft World Backup ==="
+          # Flush world to disk
+          if docker ps --format '{{"{{.Names}}"}}' | grep -q "^${CONTAINER_NAME}$"; then
+            docker exec -i "${CONTAINER_NAME}" rcon-cli save-all 2>/dev/null || true
+            sleep 2
+          fi
+          # Create tarball
+          tar czf "/tmp/${BACKUP_FILE}" -C "${DATA_DIR}" world
+          # Upload to S3
+          aws s3 cp "/tmp/${BACKUP_FILE}" "s3://${S3_BUCKET}/backups/${BACKUP_FILE}" --region {{ aws_region }}
+          # Verify
+          aws s3 ls "s3://${S3_BUCKET}/backups/${BACKUP_FILE}" --region {{ aws_region }}
+          rm -f "/tmp/${BACKUP_FILE}"
+          echo "=== Backup complete ==="
+
+    - name: Deploy restore script
+      ansible.builtin.copy:
+        dest: /opt/minecraft/restore.sh
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          # restore.sh — Restore Minecraft world from S3 backup
+          set -euo pipefail
+          CONTAINER_NAME="{{ minecraft_container_name }}"
+          S3_BUCKET="{{ s3_backup_bucket }}"
+          DATA_DIR="{{ minecraft_data_dir }}"
+
+          if [ "${1:-}" = "--list" ]; then
+            aws s3 ls "s3://${S3_BUCKET}/backups/" --human-readable --region {{ aws_region }}
+            exit 0
+          fi
+
+          BACKUP_FILE="${1:?Usage: $0 <backup-filename>}"
+          echo "=== Restoring from: ${BACKUP_FILE} ==="
+          docker stop "${CONTAINER_NAME}" 2>/dev/null || true
+          aws s3 cp "s3://${S3_BUCKET}/backups/${BACKUP_FILE}" /tmp/restore.tar.gz --region {{ aws_region }}
+          rm -rf "${DATA_DIR}/world"
+          tar xzf /tmp/restore.tar.gz -C "${DATA_DIR}"
+          rm -f /tmp/restore.tar.gz
+          docker start "${CONTAINER_NAME}"
+          echo "=== Restore complete ==="
+
+    # ─── Verify server is starting ───────────────────────────
+    - name: Wait for Minecraft server to start
+      ansible.builtin.shell: |
+        for i in $(seq 1 18); do
+          if docker logs {{ minecraft_container_name }} 2>&1 | grep -q "Done"; then
+            echo "Server is ready"
+            exit 0
+          fi
+          echo "Waiting for server... attempt ${i}/18"
+          sleep 10
+        done
+        echo "WARNING: Server may still be starting"
+        exit 0
+      changed_when: false

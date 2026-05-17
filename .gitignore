@@ -1,0 +1,22 @@
+# Ops 3 — Terraform state and generated files
+*.tfstate
+*.tfstate.backup
+.terraform/
+.terraform.lock.hcl
+crash.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Ansible
+ansible/inventory.ini
+*.retry
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# SSH keys — never commit
+*.pem
+*.pub

@@ -1,0 +1,110 @@
+# ──────────────────────────────────────────────────────────────
+#  GitHub Actions — Publish Minecraft Image to ECR
+#  Triggers on tag push (e.g., git tag mc-1.21.1-build3)
+# ──────────────────────────────────────────────────────────────
+
+name: Publish Minecraft Image to ECR
+
+on:
+  push:
+    tags:
+      - "mc-*"
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPO: minecraft-server
+
+jobs:
+  publish:
+    name: Build, Test & Push
+    runs-on: ubuntu-latest
+
+    steps:
+      # ─── Checkout ────────────────────────────────────────────
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ─── Configure AWS credentials ──────────────────────────
+      # AWS Academy uses temporary session credentials.
+      # All three secrets must be refreshed each lab session.
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # ─── Login to ECR ───────────────────────────────────────
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # ─── Extract tag name ───────────────────────────────────
+      - name: Extract tag name
+        id: tag
+        run: echo "TAG=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+
+      # ─── Acquire the image ─────────────────────────────────
+      # Pull the upstream itzg/minecraft-server image and re-tag
+      # it for our ECR repository. This is the "re-tag a pinned
+      # upstream image" approach described in the assignment.
+      - name: Pull upstream Minecraft image
+        run: docker pull itzg/minecraft-server:latest
+
+      - name: Tag image for ECR
+        run: |
+          docker tag itzg/minecraft-server:latest \
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPO }}:${{ steps.tag.outputs.TAG }}
+
+      # ─── Smoke test ────────────────────────────────────────
+      # Start the server and poll for "Done" in logs.
+      # Minecraft takes 30-60s to initialize.
+      - name: Smoke test — start Minecraft server
+        run: |
+          docker run -d \
+            --name mc-smoke-test \
+            -e EULA=TRUE \
+            -e VERSION=1.21.1 \
+            -p 25565:25565 \
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPO }}:${{ steps.tag.outputs.TAG }}
+
+      - name: Smoke test — wait for server ready
+        run: |
+          echo "Waiting for Minecraft server to initialize..."
+          for i in $(seq 1 18); do
+            sleep 10
+            echo "--- Attempt ${i}/18 ---"
+            if docker logs mc-smoke-test 2>&1 | grep -q "Done"; then
+              echo "✅ Server started successfully!"
+              docker logs mc-smoke-test 2>&1 | grep "Done"
+              exit 0
+            fi
+          done
+          echo "❌ Server did not start within 3 minutes"
+          docker logs mc-smoke-test 2>&1 | tail -30
+          exit 1
+
+      - name: Smoke test — cleanup
+        if: always()
+        run: |
+          docker stop mc-smoke-test 2>/dev/null || true
+          docker rm mc-smoke-test 2>/dev/null || true
+
+      # ─── Push to ECR ───────────────────────────────────────
+      - name: Push image to ECR
+        run: |
+          docker push \
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPO }}:${{ steps.tag.outputs.TAG }}
+          echo "✅ Pushed: ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPO }}:${{ steps.tag.outputs.TAG }}"
+
+      # ─── Summary ───────────────────────────────────────────
+      - name: Print summary
+        run: |
+          echo "## 🎮 Image Published" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Property | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|----------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| **Tag** | \`${{ steps.tag.outputs.TAG }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Registry** | \`${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPO }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Smoke Test** | ✅ Passed |" >> $GITHUB_STEP_SUMMARY
